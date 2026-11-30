@@ -472,13 +472,13 @@ class ImporterApp(App[None]):
         ]
 
     def status_cell(self, record: dict | None) -> Text:
-        """Where an imported session went: ✓ Project, or ⏳ Project while filing waits for Codex."""
+        """Where an imported session went: ✓ Project, or ◷ Project while filing waits for Codex."""
         if not record:
             return Text("")
         colors = _palette(self)
         waiting = self.pending_threads.get(record["thread_id"])
         if waiting:
-            return Text(f"⏳ {waiting}", style=colors["warning"])
+            return Text(f"◷ {waiting}", style=colors["warning"])
         if "project_name" not in record:
             return Text("✓ imported", style=colors["success"])
         return Text(f"✓ {record['project_name'] or 'no project'}", style=colors["success"])
@@ -517,7 +517,11 @@ class ImporterApp(App[None]):
                  f"{fmt.size(s.size)} · ran in {self.tilde(s.cwd)}"),
         ]
         record = self.importer.imported_as(s)
-        if record:
+        waiting = self.pending_threads.get(record["thread_id"]) if record else None
+        if waiting:
+            lines.append(Text(f"Imported (Codex thread {record['thread_id']}). It goes into {waiting} once Codex "
+                              "desktop is closed: see the banner above.", style=colors["warning"]))
+        elif record:
             lines.append(Text(f"Imported before → {record.get('project_name') or 'no project'} "
                               f"(Codex thread {record['thread_id']}). Importing again files that thread instead "
                               "of making a copy.", style=colors["success"]))
@@ -575,7 +579,7 @@ class ImporterApp(App[None]):
         ready = self.codex_checked and self.codex_open is not True
         banner.set_class(ready, "-ready")
         if not self.codex_checked:
-            text = Text.assemble(("⏳ ", ""), (f"{things} {verb} waiting to be filed into Codex projects. ", "bold"),
+            text = Text.assemble(("◷  ", ""), (f"{things} {verb} waiting to be filed into Codex projects. ", "bold"),
                                  "Checking whether Codex desktop is open…")
         elif self.codex_open:
             text = Text.assemble(("⚠  ", ""), (f"{things} {verb} waiting to be filed into Codex projects.", "bold"),

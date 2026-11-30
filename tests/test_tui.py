@@ -109,6 +109,25 @@ async def test_banner_waits_for_codex_then_applies(world):
         assert world.desktop_setting("thread-project-assignments")["t1"]["projectId"] == "proj-research"
 
 
+async def test_waiting_threads_are_marked_in_the_list(world):
+    from codex_importer.system import write_json
+
+    imp = world.importer()
+    billing = next(s for s in imp.sessions if s.title == "Billing refactor")
+    write_json(imp.paths.ledger, {"version": 1, "imports": [
+        {"session_key": billing.key, "claude_session_ids": billing.cli_ids, "title": billing.title,
+         "thread_id": "t1", "project_id": None, "project_name": None}]})
+    queue_one(imp)
+    world.apps["codex"] = True
+    app = ImporterApp(imp)
+    async with app.run_test(size=SIZE) as pilot:
+        await ready(pilot, app)
+        await until(pilot, lambda: app.pending_threads, "the waiting list")
+        status = app.query_one("#sessions").get_cell(billing.key, "status")
+        assert str(status) == "◷ Research"
+        assert "once Codex desktop is closed" in str(app.query_one("#details").render())
+
+
 async def test_trash_tab_restores(world):
     imp = world.importer()
     imp.trash(next(s for s in imp.sessions if s.title == "Order book basics"))
