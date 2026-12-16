@@ -27,13 +27,22 @@ class Session:
     desktop_meta: Path | None = None
     archived: bool = False
     running: bool = False
+    cloud_id: str | None = None
+
+    @property
+    def importable(self) -> bool:
+        return bool(self.cloud_id or self.transcript)
 
     @property
     def source(self) -> str:
+        if self.cloud_id:
+            return "cloud"
         return "app" if self.desktop_meta else "cli"
 
     @property
     def source_label(self) -> str:
+        if self.cloud_id:
+            return "Claude Cloud"
         return "Claude app" if self.desktop_meta else "Claude Code"
 
     @property
@@ -190,6 +199,11 @@ def discover_sessions(paths: Paths, host: Host) -> list[Session]:
 def resolve_session(spec: str, sessions: list[Session]) -> Session:
     """Find a session by exact title, Claude desktop id, or Claude Code session id (or prefix)."""
     s = spec.strip()
+    if s.startswith(("session_", "cse_")):
+        key = "session_" + s.split("_", 1)[1]
+        for session in sessions:
+            if session.cloud_id and session.key == key:
+                return session
     low = s.lower().removeprefix("local_")
     by_id = [x for x in sessions if low in (x.key.lower().removeprefix("local_"), *x.cli_ids)]
     if not by_id and re.fullmatch(r"[0-9a-f-]{6,36}", low):
@@ -225,6 +239,8 @@ def _slug(text: str) -> str:
 
 def trash_session(session: Session, paths: Paths, host: Host) -> Path:
     """Move every file of a Claude Code session to the trash. Returns the trash entry."""
+    if session.cloud_id:
+        raise Fail("Cloud originals are always kept.")
     if session.running:
         raise Fail(f"{session.title!r} is still open in Claude; close it before deleting it.")
     base = paths.trash / f"{_stamp()}-{_slug(session.title)}"

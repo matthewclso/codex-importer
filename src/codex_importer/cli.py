@@ -10,6 +10,7 @@ from pathlib import Path
 
 from . import __version__
 from .claude import Session, resolve_session
+from .cloud import CONNECT, SETUP, CloudBridge, extension_folder
 from .engine import Importer, PlanItem, Report
 from .fmt import clip
 from .fmt import size as fmt_size
@@ -27,7 +28,7 @@ def print_sessions(sessions: list[Session]) -> None:
     title_w = max(20, _width() - len(head) - 1)
     for i, s in enumerate(sessions, 1):
         flags = (" [open in Claude]" if s.running else "") + (" [archived]" if s.archived else "") \
-            + ("" if s.transcript else " [no transcript]")
+            + ("" if s.importable else " [no transcript]")
         print(f"{i:>3}  {fmt_time(s.last_active):<16}  {fmt_size(s.size):>8}  {s.source_label:<11}  "
               f"{clip(s.title + flags, title_w)}")
 
@@ -91,6 +92,26 @@ def load_plan(imp: Importer, path: Path, project, delete: bool) -> list[PlanItem
 # ------------------------------------------------------------------- commands
 
 
+def cmd_extension(imp: Importer, args) -> int:
+    print(SETUP)
+    print(extension_folder(imp.host))
+    print("\nRun codex-importer and choose Connect cloud. " + CONNECT)
+    return 0
+
+
+def connect_cloud(imp: Importer, *, list_only: bool) -> None:
+    print(SETUP, file=sys.stderr)
+    print(extension_folder(imp.host), file=sys.stderr)
+    imp.cloud = CloudBridge(imp.paths.home, list_only=list_only)
+    print("\n" + CONNECT, file=sys.stderr)
+    print(f"Pairing code   {imp.cloud.code}", file=sys.stderr, flush=True)
+    if not imp.cloud.ready.wait(timeout=600):
+        raise Fail("Cloud connection timed out. Start again for a new pairing code.")
+    if imp.cloud.error:
+        raise Fail(imp.cloud.error)
+    print(f"Connected to {len(imp.cloud.sessions)} cloud sessions.", file=sys.stderr)
+
+
 def cmd_list(imp: Importer, args) -> int:
     sessions = [s for s in imp.sessions if args.all or not s.archived]
     if args.json:
@@ -127,6 +148,8 @@ def cmd_import(imp: Importer, args) -> int:
     seen: set[str] = set()
     plan = [it for it in plan if not (it.session.key in seen or seen.add(it.session.key))]
     for it in plan:
+        if it.session.cloud_id and it.delete:
+            raise Fail("Cloud originals are always kept. Use --keep or set the cloud entry to keep in your plan.")
         if it.delete and it.session.running:
             raise Fail(f"{it.session.title!r} is open in Claude, so it cannot be deleted; close it or use --keep.")
 
@@ -215,8 +238,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command")
 
+    p = sub.add_parser("extension", help="show the bundled Chrome / Edge extension folder and setup steps")
+    p.set_defaults(func=cmd_extension)
+
     p = sub.add_parser("list", help="list Claude Code sessions")
-    p.add_argument("--all", action="store_true", help="include archived Claude desktop sessions")
+    p.add_argument("--all", action="store_true", help="include archived sessions")
+    p.add_argument("--cloud", action="store_true", help="connect the browser extension and include cloud sessions")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_list)
 
@@ -225,6 +252,7 @@ def main(argv: list[str] | None = None) -> int:
     p.set_defaults(func=cmd_projects)
 
     p = sub.add_parser("import", help="import sessions without the UI")
+    p.add_argument("--cloud", action="store_true", help="connect the browser extension to import cloud sessions")
     p.add_argument("sessions", nargs="*", metavar="SESSION",
                    help="session title (exact), Claude desktop id, or Claude Code session id")
     p.add_argument("-p", "--project", help="Codex project name or id ('none' for no project)")
@@ -259,8 +287,13 @@ def main(argv: list[str] | None = None) -> int:
                 parser.print_help()
                 return 0
             return run_tui(imp)
-        return args.func(imp, args)
-    except Fail as e:
+        try:
+            if getattr(args, "cloud", False):
+                connect_cloud(imp, list_only=args.command == "list" or getattr(args, "dry_run", False))
+            return args.func(imp, args)
+        finally:
+            imp.disconnect_cloud()
+    except (Fail, OSError) as e:
         print(f"codex-importer: {e}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:

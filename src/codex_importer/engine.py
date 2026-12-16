@@ -7,11 +7,13 @@ import json
 import os
 import re
 import shutil
+import tempfile
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from .claude import Session, TrashEntry, discover_sessions, restore_entry, trash_entries, trash_session
+from .cloud import CloudBridge, write_transcript
 from .codex import AppServer, DesktopState, Project, RpcError, list_projects
 from .system import Fail, Host, Paths, read_json, write_json
 
@@ -57,6 +59,7 @@ class Importer:
         self.host = host or Host(self.paths)
         self._sessions: list[Session] | None = None
         self._projects: list[Project] | None = None
+        self.cloud: CloudBridge | None = None
 
     # ------------------------------------------------------------ reading state
 
@@ -64,6 +67,9 @@ class Importer:
     def sessions(self) -> list[Session]:
         if self._sessions is None:
             self._sessions = discover_sessions(self.paths, self.host)
+            if self.cloud:
+                self._sessions.extend(self.cloud.sessions)
+                self._sessions.sort(key=lambda s: s.last_active, reverse=True)
         return self._sessions
 
     @property
@@ -77,6 +83,12 @@ class Importer:
 
     def refresh(self) -> None:
         self._sessions = None
+
+    def disconnect_cloud(self) -> None:
+        if self.cloud:
+            self.cloud.close()
+            self.cloud = None
+            self.refresh()
 
     def resolve_project(self, spec: str | None) -> Project | None:
         if spec is None or spec.strip().lower() in ("", "none", "-"):
@@ -122,35 +134,46 @@ class Importer:
                 if Path(r.get("source_path", "")).stem in session.cli_ids and r.get("imported_thread_id")]
         return list(dict.fromkeys(reversed(ids)))
 
-    def _stage(self, items: list[PlanItem], stage_home: Path) -> None:
-        """Copy transcripts where Codex's importer looks for them, under a private HOME."""
-        for it in items:
-            s = it.session
+    def _stage(self, it: PlanItem, stage_home: Path) -> None:
+        """Prepare one transcript where Codex looks for it, under a private HOME."""
+        s = it.session
+        dest = stage_home / ".claude/projects" / re.sub(r"[^A-Za-z0-9]", "-", s.cwd) / f"{s.primary}.jsonl"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if s.cloud_id:
+            try:
+                if not self.cloud:
+                    raise Fail("Connect cloud before importing.")
+                write_transcript(s, self.cloud.pages(s.cloud_id), dest)
+            except (Fail, OSError) as e:
+                dest.unlink(missing_ok=True)
+                it.status, it.detail = "failed", str(e)
+                return
+        else:
             assert s.transcript
-            dest = stage_home / ".claude/projects" / re.sub(r"[^A-Za-z0-9]", "-", s.cwd) / f"{s.primary}.jsonl"
-            dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(s.transcript, dest)  # a fresh mtime keeps it in Codex's recency window
-            # Codex names the thread after the transcript's latest custom-title record. Add one
-            # with the title shown in Claude (to this private copy only): renaming the thread
-            # afterwards would make Codex reset its created and updated times.
-            with open(dest, "rb+") as f:
-                needs_newline = False
-                if f.seek(0, os.SEEK_END) > 0:
-                    f.seek(-1, os.SEEK_END)
-                    needs_newline = f.read(1) != b"\n"
-                record = {"type": "custom-title", "customTitle": s.title, "sessionId": s.primary}
-                f.write((b"\n" if needs_newline else b"") + json.dumps(record, ensure_ascii=False).encode() + b"\n")
-            src_dir = s.transcript.parent
-            if src_dir.name == f"ssh-{s.primary}":  # Claude desktop's Windows mirror of a WSL session
-                agents = sorted(src_dir.glob("agent-*"))
-                if agents:
-                    sub = dest.parent / s.primary / "subagents"
-                    sub.mkdir(parents=True, exist_ok=True)
-                    for a in agents:
-                        shutil.copyfile(a, sub / a.name)
-            elif (src_dir / s.primary).is_dir():
-                shutil.copytree(src_dir / s.primary, dest.parent / s.primary, dirs_exist_ok=True)
-            it.staged = dest
+        # Codex names the thread after the transcript's latest custom-title record. Add one
+        # with the title shown in Claude (to this private copy only): renaming the thread
+        # afterwards would make Codex reset its created and updated times.
+        with open(dest, "rb+") as f:
+            needs_newline = False
+            if f.seek(0, os.SEEK_END) > 0:
+                f.seek(-1, os.SEEK_END)
+                needs_newline = f.read(1) != b"\n"
+            record = {"type": "custom-title", "customTitle": s.title, "sessionId": s.primary}
+            f.write((b"\n" if needs_newline else b"") + json.dumps(record, ensure_ascii=False).encode() + b"\n")
+        it.staged = dest
+        if s.cloud_id:
+            return
+        src_dir = s.transcript.parent
+        if src_dir.name == f"ssh-{s.primary}":  # Claude desktop's Windows mirror of a WSL session
+            agents = sorted(src_dir.glob("agent-*"))
+            if agents:
+                sub = dest.parent / s.primary / "subagents"
+                sub.mkdir(parents=True, exist_ok=True)
+                for a in agents:
+                    shutil.copyfile(a, sub / a.name)
+        elif (src_dir / s.primary).is_dir():
+            shutil.copytree(src_dir / s.primary, dest.parent / s.primary, dirs_exist_ok=True)
 
     def run(self, plan: list[PlanItem], *, force: bool = False,
             progress: Progress | None = None) -> Report:
@@ -158,16 +181,20 @@ class Importer:
         say = progress or (lambda msg, done, total: None)
         report = Report(plan)
         for it in plan:
-            if not it.session.transcript:
+            if it.session.cloud_id:
+                it.delete = False
+                cwd = it.project.path if it.project else str(self.paths.home)
+                it.session = replace(it.session, cwd=cwd)
+            if not it.session.importable:
                 it.status, it.detail = "failed", "its transcript was not found"
-            elif not Path(it.session.cwd).is_dir():
+            elif not it.session.cwd or not Path(it.session.cwd).is_dir():
                 it.status, it.detail = "failed", (f"its folder {it.session.cwd} no longer exists, and Codex only "
                                                   "imports sessions whose folder exists")
         todo_all = [it for it in plan if it.status == "pending"]
 
-        stage_home = self.paths.cache_dir / f"stage-{dt.datetime.now():%Y%m%d-%H%M%S}-{os.getpid()}"
-        try:
-            self._stage(todo_all, stage_home)
+        self.paths.cache_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="stage-", dir=self.paths.cache_dir) as stage:
+            stage_home = Path(stage)
             say("Starting Codex…", 0, len(plan))
             with AppServer(self.paths, home=stage_home) as srv:
                 todo = []
@@ -178,6 +205,11 @@ class Importer:
                         it.thread_id, it.status = existing, "already in Codex"
                     else:
                         todo.append(it)
+                for index, it in enumerate(todo):
+                    if it.session.cloud_id:
+                        say(f"Reading cloud session {index + 1} of {len(todo)}…", index, len(plan))
+                    self._stage(it, stage_home)
+                todo = [it for it in todo if it.staged]
                 if todo:
                     self._import(srv, todo, say, len(plan) - len(todo), len(plan))
                 for it in plan:
@@ -187,8 +219,6 @@ class Importer:
                                                                    "projectId": it.project.id})
                         except RpcError as e:
                             it.detail = f"not filed into {it.project.name}: {e.message}"
-        finally:
-            shutil.rmtree(stage_home, ignore_errors=True)
         self._record(plan)
 
         say("Filing into projects…", len(plan), len(plan))
