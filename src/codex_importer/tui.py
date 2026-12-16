@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import shutil
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -9,7 +11,7 @@ from rich.text import Text
 from textual import on, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, Vertical
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.coordinate import Coordinate
 from textual.screen import ModalScreen
 from textual.widgets import (
@@ -29,6 +31,7 @@ from textual.widgets.option_list import Option
 
 from . import fmt
 from .claude import Session
+from .cloud import CONNECT, SETUP, CloudBridge, extension_folder
 from .codex import Project
 from .engine import Importer, PlanItem, Report
 
@@ -53,6 +56,72 @@ def _palette(app: App) -> dict[str, str]:
 
 
 # --------------------------------------------------------------------- dialogs
+
+
+class CloudScreen(ModalScreen["CloudBridge | None"]):
+    """Show the one-time browser setup and pair without blocking Textual."""
+
+    BINDINGS = (Binding("escape", "cancel", "Cancel"),)
+
+    def __init__(self, importer: Importer):
+        super().__init__()
+        self.host = importer.host
+        self.folder = extension_folder(self.host)
+        self.bridge = CloudBridge(importer.paths.home)
+        self.connected = False
+
+    def compose(self) -> ComposeResult:
+        with VerticalScroll(id="connect-cloud", classes="dialog wide"):
+            yield Label("Connect Claude Code cloud", classes="dialog-title")
+            yield Static("1  Install once", classes="step")
+            yield Static(SETUP)
+            yield Static(Text(self.folder), id="cloud-folder")
+            yield Static("2  Pair this time", id="pair-step", classes="step")
+            yield Static(CONNECT)
+            yield Static(self.bridge.code, id="cloud-code")
+            yield Static("Waiting for the browser…  Transcripts load only after confirmation.",
+                         id="cloud-status", classes="dialog-note")
+            with Horizontal(classes="dialog-buttons", id="cloud-actions"):
+                yield Button("Cancel", id="cancel", compact=True)
+                yield Button("Copy folder", id="copy-folder", compact=True)
+                yield Button("Copy code", id="copy-code", variant="primary", compact=True)
+
+    def on_mount(self) -> None:
+        self.query_one("#copy-code", Button).focus(scroll_visible=False)
+        self.set_interval(0.25, self.poll)
+
+    def poll(self) -> None:
+        if self.bridge.ready.is_set():
+            if self.bridge.error:
+                self.app.notify(self.bridge.error, title="Cloud connection failed", severity="error", timeout=10)
+                self.action_cancel()
+            else:
+                self.connected = True
+                self.dismiss(self.bridge)
+        elif self.bridge.origin:
+            self.query_one("#cloud-status", Static).update("Paired. Choose a workspace in the browser if prompted.")
+
+    @on(Button.Pressed, "#copy-code")
+    @on(Button.Pressed, "#copy-folder")
+    def copy(self, event: Button.Pressed) -> None:
+        text = self.folder if event.button.id == "copy-folder" else self.bridge.code
+        if self.host.kind == "wsl" and shutil.which("clip.exe"):
+            try:
+                subprocess.run(["clip.exe"], input=text.encode("utf-16-le"), timeout=3, check=True)
+            except (OSError, subprocess.SubprocessError):
+                self.notify("Copy the text above manually.", severity="warning")
+                return
+        else:
+            self.app.copy_to_clipboard(text)
+        self.notify("Copied. If your terminal blocks clipboard access, select the text above.")
+
+    @on(Button.Pressed, "#cancel")
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+    def on_unmount(self) -> None:
+        if not self.connected:
+            self.bridge.close()
 
 
 class ProjectScreen(ModalScreen["tuple[bool, Project | None] | None"]):
@@ -115,6 +184,8 @@ class ConfirmScreen(ModalScreen[bool]):
             yield Label(f"Import {fmt.plural(n, 'session')} into Codex?", classes="dialog-title")
             yield DataTable(id="plan", cursor_type="none", zebra_stripes=True)
             notes = []
+            if any(it.session.cloud_id for it in self.plan):
+                notes.append("Cloud originals stay in Claude. Without a project, cloud threads use your home folder.")
             if deleting:
                 notes.append(f"After importing, {fmt.plural(deleting, 'Claude Code session')} will be moved to the "
                              "trash. You can restore them from the Trash tab.")
@@ -133,7 +204,7 @@ class ConfirmScreen(ModalScreen[bool]):
         table.add_columns("Session", "Codex project", "Claude copy")
         for it in self.plan:
             table.add_row(
-                fmt.clip(it.session.title, 60),
+                Text(("Cloud · " if it.session.cloud_id else "") + fmt.clip(it.session.title, 60)),
                 Text(it.project.name) if it.project else Text("no project", style="dim italic"),
                 Text("delete", style=f"bold {colors['error']}") if it.delete else Text("keep", style="dim"),
             )
@@ -221,7 +292,7 @@ class ProgressScreen(ModalScreen["Report | None"]):
             else:
                 result = Text(it.detail or it.status, style=colors["error"])
                 mark = Text("✖", style=f"bold {colors['error']}")
-            table.add_row(mark, fmt.clip(it.session.title, 50), result)
+            table.add_row(mark, Text(fmt.clip(it.session.title, 50)), result)
 
         notes = []
         if report.filing == "queued":
@@ -252,6 +323,7 @@ class SessionTable(DataTable):
         Binding("space", "app.toggle", "Select"),
         Binding("a", "app.select_all", "All"),
         Binding("p", "app.project", "Project"),
+        Binding("c", "app.cloud", "Cloud"),
         Binding("d", "app.keep_delete", "Keep/Delete"),
         Binding("i", "app.import", "Import"),
         Binding("slash", "app.filter", "Filter"),
@@ -300,7 +372,9 @@ class ImporterApp(App[None]):
     TabbedContent { height: 1fr; margin: 0 1; }
     TabPane { padding: 1 1 0 1; }
 
-    #filter { border: none; height: 1; padding: 0 1; margin: 0 0 1 0; background: $boost; }
+    #top { height: 1; margin-bottom: 1; }
+    #btn-cloud { height: 1; min-width: 20; margin-left: 1; }
+    #filter { width: 1fr; border: none; height: 1; padding: 0 1; margin: 0 0 1 0; background: $boost; }
     #filter:focus { background: $boost; border: none; }
     #sessions, #trash { height: 1fr; min-height: 4; }
     #details {
@@ -329,6 +403,12 @@ class ImporterApp(App[None]):
         border: round $accent;
     }
     .dialog.wide { width: 100; }
+    .step { color: $accent; text-style: bold; }
+    #cloud-code, #cloud-folder { background: $boost; padding: 0 1; margin-top: 1; }
+    #connect-cloud { max-height: 98%; padding: 0 2; }
+    #pair-step { margin-top: 1; }
+    #cloud-actions { height: 1; margin: 1 0; }
+    #cloud-actions Button { min-width: 12; }
     .dialog-title { text-style: bold; color: $text; margin: 0 0 1 0; width: 100%; }
     .dialog-sub { color: $text-muted; margin: 0 0 1 0; width: 100%; height: auto; }
     .dialog-note { color: $text-muted; margin: 1 0 0 0; width: 100%; height: auto; }
@@ -364,7 +444,9 @@ class ImporterApp(App[None]):
             yield Button("Apply now", id="apply", variant="success")
         with TabbedContent(id="tabs"):
             with TabPane("Sessions", id="tab-sessions"):
-                yield Input(placeholder="Filter by title…   (press / from the list)", id="filter")
+                with Horizontal(id="top"):
+                    yield Input(placeholder="Filter by title…   (press / from the list)", id="filter")
+                    yield Button("Connect cloud", id="btn-cloud", compact=True)
                 yield SessionTable(id="sessions", cursor_type="row", zebra_stripes=True)
                 yield Static(id="empty")
                 yield Static(id="details")
@@ -384,6 +466,8 @@ class ImporterApp(App[None]):
 
     def on_mount(self) -> None:
         self.theme = "tokyo-night"
+        if self.importer.cloud:
+            self.query_one("#btn-cloud", Button).label = "Disconnect cloud"
         table = self.query_one(SessionTable)
         table.add_column(" ", key="sel", width=1)
         table.add_column("Session", key="title")
@@ -411,7 +495,7 @@ class ImporterApp(App[None]):
     def load(self, refresh: bool = False) -> None:
         if refresh:
             self.importer.refresh()
-        sessions = [s for s in self.importer.sessions if not s.archived]
+        sessions = [s for s in self.importer.sessions if not s.archived or s.cloud_id]
         projects = self.importer.projects
         self.call_from_thread(self._loaded, sessions, projects)
 
@@ -428,7 +512,7 @@ class ImporterApp(App[None]):
             empty.update(Text.assemble(
                 ("No Claude Code sessions found.\n\n", "bold"),
                 "Looked in ", (str(self.importer.paths.claude_dir / "projects"), "italic"),
-                " and in the Claude desktop app's session list.",
+                " and the Claude desktop app. Choose Connect cloud for sessions on the web.",
             ))
         self.rebuild()
         if sessions and not isinstance(self.focused, Input):
@@ -455,9 +539,12 @@ class ImporterApp(App[None]):
         chosen = s.key in self.selected
         choice = self.choices.get(s.key, Choice())
         title = Text(fmt.clip(s.title, max(24, min(70, self.size.width - 75))), style="bold" if chosen else "")
+        if s.cloud_id:
+            badge = "Cloud · archived" if s.archived else "Cloud"
+            title = Text.assemble((badge + "  ", f"bold {colors['accent']}"), title)
         if s.running:
             title.append("  open in Claude", style=f"italic {colors['warning']}")
-        if not s.transcript:
+        if not s.importable:
             title.stylize("dim strike")
         record = self.importer.imported_as(s)
         return [
@@ -516,6 +603,8 @@ class ImporterApp(App[None]):
             Text(f"{s.source_label} session · last active {fmt.timestamp(s.last_active)} · "
                  f"{fmt.size(s.size)} · ran in {self.tilde(s.cwd)}"),
         ]
+        if s.cloud_id:
+            lines[1] = Text(f"Claude Cloud · {s.key} · original always kept")
         record = self.importer.imported_as(s)
         waiting = self.pending_threads.get(record["thread_id"]) if record else None
         if waiting:
@@ -528,9 +617,12 @@ class ImporterApp(App[None]):
         if s.running:
             lines.append(Text("Open in Claude: it can be imported, but not deleted until you close it there.",
                               style=colors["warning"]))
-        if not s.transcript:
+        if not s.importable:
             lines.append(Text("Its transcript could not be found, so it cannot be imported.",
                               style=colors["error"]))
+        elif s.cloud_id:
+            project = self.choices.get(s.key, Choice()).project
+            lines.append(Text("Working folder: " + self.tilde(project.path if project else self.importer.paths.home)))
         elif not record and not s.running:
             lines.append(Text(f"Transcript: {self.tilde(s.transcript)}", style="dim"))
         details.update(Text("\n").join(lines))
@@ -633,6 +725,32 @@ class ImporterApp(App[None]):
 
     # ---------------------------------------------------------------- actions
 
+    @on(Button.Pressed, "#btn-cloud")
+    def action_cloud(self) -> None:
+        button = self.query_one("#btn-cloud", Button)
+        if self.importer.cloud:
+            self.importer.disconnect_cloud()
+            button.label = "Connect cloud"
+            self.load(refresh=True)
+            return
+
+        def connected(bridge: CloudBridge | None) -> None:
+            if not bridge:
+                return
+            self.importer.cloud = bridge
+            button.label = "Disconnect cloud"
+            self.query_one("#filter", Input).value = ""
+            self.load(refresh=True)
+            self.notify(f"Connected to {fmt.plural(len(bridge.sessions), 'cloud session')}. Keep both tabs open.")
+
+        try:
+            self.push_screen(CloudScreen(self.importer), connected)
+        except OSError as e:
+            self.notify(str(e), severity="error")
+
+    def on_unmount(self) -> None:
+        self.importer.disconnect_cloud()
+
     def targets(self) -> list[Session]:
         """The selected sessions, or the highlighted one when nothing is selected."""
         if self.selected:
@@ -641,7 +759,7 @@ class ImporterApp(App[None]):
         return [current] if current else []
 
     def select(self, s: Session, on: bool) -> None:
-        if on and not s.transcript:
+        if on and not s.importable:
             self.notify("Its transcript could not be found, so it cannot be imported.", severity="warning")
             return
         if on:
@@ -666,7 +784,7 @@ class ImporterApp(App[None]):
         self.show_details()
 
     def action_select_all(self) -> None:
-        visible = [s for s in self.visible() if s.transcript]
+        visible = [s for s in self.visible() if s.importable]
         everything = all(s.key in self.selected for s in visible)
         for s in visible:
             self.select(s, not everything)
@@ -687,15 +805,21 @@ class ImporterApp(App[None]):
             for s in sessions:
                 self.choices.setdefault(s.key, Choice()).project = project
                 self.select(s, True)
+            self.show_details()
             self.update_summary()
 
         self.push_screen(ProjectScreen(self.projects, len(sessions), current), chosen)
 
     @on(Button.Pressed, "#btn-keep")
     def action_keep_delete(self) -> None:
-        sessions = [s for s in self.targets() if s.transcript]
+        sessions = [s for s in self.targets() if s.importable]
         if not sessions:
             return
+        if any(s.cloud_id for s in sessions):
+            self.notify("Cloud originals are always kept.")
+            sessions = [s for s in sessions if not s.cloud_id]
+            if not sessions:
+                return
         deletable = [s for s in sessions if not s.running]
         if not deletable:
             self.notify("It is open in Claude, so it will be kept. Close it there to delete it.",

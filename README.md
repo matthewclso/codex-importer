@@ -1,6 +1,6 @@
 # Codex Importer
 
-Choose which Claude Code sessions to bring into Codex, pick the Codex project each one lands in, and decide whether to keep or delete the Claude copy, all from a terminal UI.
+Pick local and [cloud Claude Code sessions](#cloud-sessions), select a Codex project for each, and import them together. Cloud originals always stay in Claude.
 
 ![Codex Importer](docs/screenshot.svg)
 
@@ -34,19 +34,39 @@ uvx --from git+https://github.com/matthewclso/codex-importer codex-importer
 
 ## Using it
 
-The main screen lists your Claude Code sessions, newest first. Pick the ones you want, choose where they go, and import.
+The main screen starts with local sessions, newest first. Choose **Connect cloud** to include sessions from Claude Code on the web, desktop or mobile. Local imports work without a browser.
 
 | Key | What it does |
 | --- | --- |
 | `Space` or click | Select a session |
-| `a` | Select all, or none |
+| `a` | Select all visible sessions, or none |
+| `c` | Connect or disconnect Claude Code cloud |
 | `p` | Choose the Codex project for the selected sessions |
-| `d` | Toggle whether the Claude copy is kept or deleted after import |
+| `d` | Toggle keep or delete for selected local sessions |
 | `/` | Filter by title (`Esc` clears it) |
 | `i` | Import (you get to review the plan first) |
 | `q` | Quit |
 
-The buttons at the bottom do the same things with the mouse. Sessions you select after choosing a project get that project too, and the panel under the list shows details for the highlighted session, including whether it was imported before.
+Sessions you select after choosing a project get that project too, and the panel under the list shows details for the highlighted session, including whether it was imported before.
+
+### Cloud sessions
+
+**Install the bundled extension once**
+
+1. Run `codex-importer` and click **Connect cloud** next to the filter. Click **Copy folder**. You can also run `codex-importer extension` to print the folder path.
+2. In Chrome, open `chrome://extensions`. In Edge, open `edge://extensions`. Turn on **Developer mode** and click **Load unpacked**.
+3. Paste the folder path into the folder picker and select the folder containing `manifest.json`. On WSL the importer shows a Windows path. Look for **Codex Importer** in the browser's Extensions menu. Pin it for easier access.
+
+**Connect and import**
+
+1. In **Connect cloud**, click **Copy code**. Only use a code from your own running importer.
+2. Sign in at [claude.ai/code](https://claude.ai/code). While viewing that tab, click **Extensions → Codex Importer**. Paste the pairing code in the new tab and click **Connect**. Choose your workspace if asked.
+3. Leave both tabs open. Return to the terminal. Rows marked **Cloud** appear alongside local sessions. Select one or more with Space, press `p` for a project, then `i` to review and confirm. Only selected new sessions need their transcripts downloaded.
+4. Choose **Disconnect cloud** or quit when finished. Each new connection uses a fresh code.
+
+The selected project's folder becomes the working directory for a new cloud thread. Without a project it uses your home folder. Importing brings over conversation history. It does not check out code, transfer the cloud environment or delete anything in Claude.
+
+**If pairing fails**, start a new connection and check that you clicked the extension on the signed-in Code tab. The terminal and browser must be on the same machine with localhost access between them. After upgrading, run `codex-importer extension`, then click **Reload** on the browser's extensions page. The earlier standalone **Cloud Session Export** prototype cannot pair with this importer.
 
 ### "Waiting to be filed" banner
 
@@ -60,7 +80,7 @@ The waiting list is saved, so you can also close Codex Importer and apply later,
 
 ### Keep or delete
 
-If you choose **delete**, the Claude Code session (its transcript, related files and its entry in the Claude desktop app) is moved to a trash folder, and only after it has imported successfully. Restore it from the **Trash** tab or with `codex-importer restore`. A session that is still open in Claude can't be deleted until you close it there.
+If you choose **delete**, the local Claude Code session (its transcript, related files and its entry in the Claude desktop app) is moved to a trash folder, and only after it has imported successfully. Restore it from the **Trash** tab or with `codex-importer restore`. A session that is still open in Claude can't be deleted until you close it there.
 
 Importing a session again doesn't create a duplicate. Codex Importer finds the thread it made before and files that one instead (pass `--force` on the command line to import a fresh copy).
 
@@ -78,13 +98,18 @@ Importing a session again doesn't create a duplicate. Codex Importer finds the t
 Everything in the UI is also available as commands, for scripts:
 
 ```bash
-codex-importer list                                   # sessions
+codex-importer list                                   # local sessions
+codex-importer extension                              # show browser setup and folder
+codex-importer list --cloud --all                     # include cloud and archived sessions
+codex-importer import --cloud "Cloud notes" -p Research
 codex-importer projects                               # Codex projects
 codex-importer import "Billing refactor" -p Research  # import (add --delete to trash the Claude copy)
 codex-importer import --plan plan.json                # a different project or action per session
 codex-importer apply                                  # file waiting threads (Codex desktop closed)
 codex-importer restore                                # list or restore trashed sessions
 ```
+
+Each `--cloud` command waits for browser pairing. Instructions go to stderr, so `list --cloud --json` still outputs JSON. Use an exact title or a full cloud ID (`session_…` or `cse_…`). For a mixed plan, run `codex-importer import --cloud --plan plan.json` and keep cloud entries set to `keep`. A dry run only lists metadata.
 
 A plan file looks like this:
 
@@ -99,12 +124,13 @@ A plan file looks like this:
 }
 ```
 
-Sessions can be named by exact title, Claude desktop id, or Claude Code session id (or a unique prefix of one).
+Local sessions can be named by exact title, Claude desktop ID or Claude Code session ID (or a unique prefix).
 
 ## How it works
 
 - **Finding sessions:** it reads `~/.claude/projects` and the Claude desktop app's session list. That covers desktop sessions whose history is only kept on the Windows side.
-- **Importing:** each selected transcript is copied to a private staging folder, with the title you see in Claude added to the copy. It then starts `codex app-server` and sends `externalAgentConfig/import` for just those transcripts. This is the importer Codex's own "Import from Claude Code" uses. Your Claude files are never modified.
+- **Cloud access** is optional. The extension uses temporary access to the tab where you click it. The browser handles authentication. The extension reads Claude's session list and passes session IDs, titles, dates and archive flags to the importer over a paired loopback connection. No password, cookie or API key is sent to the importer.
+- **Importing** uses Codex's own `externalAgentConfig/import` through `codex app-server`. The importer prepares private temporary copies of local transcripts and converts cloud user and assistant events to the same JSONL format. The temporary folder is removed after the import.
 - **Filing:**
   - **Codex desktop projects on WSL:** it writes to Codex desktop's settings while Codex is closed. A backup is taken first, next to the original, as `.codex-global-state.sqlite.codex-importer-<time>.bak`.
   - **Other Codex projects:** it files threads through Codex's `thread/metadata/update` API.
@@ -112,7 +138,8 @@ Sessions can be named by exact title, Claude desktop id, or Claude Code session 
 
 Things to know:
 
-- Codex only imports a session if the folder it ran in still exists. Codex Importer tells you when that's why a session failed.
+- The local working folder must exist. For a cloud session, choose an existing project folder or leave it unassigned.
+- The cloud integration uses undocumented Claude web interfaces that can change. It follows all available event pages. It skips non-conversation events and nested subagent messages. Missing history and external files cannot be reconstructed. Session titles and IDs stay in the local import ledger.
 - Codex Importer reads and writes private files of the Codex and Claude desktop apps, and their formats can change between versions. Back up anything you can't afford to lose.
 
 ### Settings
@@ -133,12 +160,15 @@ These environment variables override where things are found:
 ```bash
 uv venv && uv pip install -e '.[test]'
 .venv/bin/pytest                                     # end-to-end tests run when `codex` is installed
+node --test tests/extension.mjs  # offline browser protocol tests
 .venv/bin/python docs/screenshot.py docs/screenshot.svg --size 112x32
 ```
 
 The tests build a fake machine (Claude Code and Claude desktop sessions, plus Codex desktop settings) in a temporary folder, so they never touch your real data.
 
 ## Uninstall
+
+If you loaded the extension, remove **Codex Importer** from your browser's extensions page.
 
 ```bash
 uv tool uninstall codex-importer      # or: pipx uninstall codex-importer

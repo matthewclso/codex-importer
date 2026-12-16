@@ -19,3 +19,5 @@ jobs:
       - run: pip install -e '.[test]'
       # Tests that drive a real Codex import skip themselves when the Codex CLI is absent.
       - run: pytest -q
+      - if: matrix.python-version == '3.13'
+        run: node --test tests/extension.mjs
