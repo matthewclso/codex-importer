@@ -12,10 +12,13 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from .claude import Session, TrashEntry, discover_sessions, restore_entry, trash_entries, trash_session
+from . import antigravity
+from .claude import discover_sessions
 from .cloud import CloudBridge, write_transcript
 from .codex import AppServer, DesktopState, Project, RpcError, list_projects
+from .sessions import Session
 from .system import Fail, Host, Paths, read_json, write_json
+from .trash import TrashEntry, restore_entry, trash_entries, trash_session
 
 Progress = Callable[[str, int, int], None]
 
@@ -48,7 +51,7 @@ class Report:
 
     @property
     def ok(self) -> bool:
-        return all(it.ok for it in self.items) and self.filing != "failed"
+        return all(it.ok and (not it.delete or it.trashed) for it in self.items) and self.filing != "failed"
 
 
 class Importer:
@@ -60,6 +63,7 @@ class Importer:
         self._sessions: list[Session] | None = None
         self._projects: list[Project] | None = None
         self.cloud: CloudBridge | None = None
+        self.antigravity_cloud: antigravity.AntigravityCloud | None = None
 
     # ------------------------------------------------------------ reading state
 
@@ -67,9 +71,11 @@ class Importer:
     def sessions(self) -> list[Session]:
         if self._sessions is None:
             self._sessions = discover_sessions(self.paths, self.host)
-            if self.cloud:
-                self._sessions.extend(self.cloud.sessions)
-                self._sessions.sort(key=lambda s: s.last_active, reverse=True)
+            self._sessions.extend(antigravity.discover(self.host))
+            for connection in (self.cloud, self.antigravity_cloud):
+                if connection:
+                    self._sessions.extend(connection.sessions)
+            self._sessions.sort(key=lambda s: s.last_active, reverse=True)
         return self._sessions
 
     @property
@@ -83,6 +89,10 @@ class Importer:
 
     def refresh(self) -> None:
         self._sessions = None
+
+    def connect_antigravity(self) -> None:
+        self.antigravity_cloud = antigravity.AntigravityCloud(self.host)
+        self.refresh()
 
     def disconnect_cloud(self) -> None:
         if self.cloud:
@@ -131,7 +141,7 @@ class Importer:
                if r.get("session_key") == session.key or set(r.get("claude_session_ids", [])) & set(session.cli_ids)]
         records = read_json(self.paths.codex_home / "external_agent_session_imports.json", {}).get("records", [])
         ids += [r["imported_thread_id"] for r in records
-                if Path(r.get("source_path", "")).stem in session.cli_ids and r.get("imported_thread_id")]
+                if Path(r.get("source_path", "")).stem in (session.cli_ids or [session.primary]) and r.get("imported_thread_id")]
         return list(dict.fromkeys(reversed(ids)))
 
     def _stage(self, it: PlanItem, stage_home: Path) -> None:
@@ -139,20 +149,22 @@ class Importer:
         s = it.session
         dest = stage_home / ".claude/projects" / re.sub(r"[^A-Za-z0-9]", "-", s.cwd) / f"{s.primary}.jsonl"
         dest.parent.mkdir(parents=True, exist_ok=True)
-        if s.cloud_id:
-            try:
+        try:
+            if s.antigravity_id:
+                antigravity.write_transcript(s, self.antigravity_cloud, dest)
+            elif s.cloud_id:
                 if not self.cloud:
-                    raise Fail("Connect cloud before importing.")
+                    raise Fail("Connect Claude Cloud before importing.")
                 write_transcript(s, self.cloud.pages(s.cloud_id), dest)
-            except (Fail, OSError) as e:
-                dest.unlink(missing_ok=True)
-                it.status, it.detail = "failed", str(e)
-                return
-        else:
-            assert s.transcript
-            shutil.copyfile(s.transcript, dest)  # a fresh mtime keeps it in Codex's recency window
+            else:
+                assert s.transcript
+                shutil.copyfile(s.transcript, dest)  # fresh mtime for Codex's recency window
+        except (Fail, OSError) as e:
+            dest.unlink(missing_ok=True)
+            it.status, it.detail = "failed", str(e)
+            return
         # Codex names the thread after the transcript's latest custom-title record. Add one
-        # with the title shown in Claude (to this private copy only): renaming the thread
+        # with the title shown in the source app (to this private copy only): renaming the thread
         # afterwards would make Codex reset its created and updated times.
         with open(dest, "rb+") as f:
             needs_newline = False
@@ -162,7 +174,7 @@ class Importer:
             record = {"type": "custom-title", "customTitle": s.title, "sessionId": s.primary}
             f.write((b"\n" if needs_newline else b"") + json.dumps(record, ensure_ascii=False).encode() + b"\n")
         it.staged = dest
-        if s.cloud_id:
+        if s.cloud_id or s.antigravity_id:
             return
         src_dir = s.transcript.parent
         if src_dir.name == f"ssh-{s.primary}":  # Claude desktop's Windows mirror of a WSL session
@@ -177,12 +189,13 @@ class Importer:
 
     def run(self, plan: list[PlanItem], *, force: bool = False,
             progress: Progress | None = None) -> Report:
-        """Import, file into projects, then keep or trash each Claude Code session."""
+        """Import, file into projects, then keep or trash each local session."""
         say = progress or (lambda msg, done, total: None)
         report = Report(plan)
         for it in plan:
             if it.session.cloud_id:
                 it.delete = False
+            if it.session.cloud_id or (it.session.antigravity_id and (it.project or not it.session.cwd)):
                 cwd = it.project.path if it.project else str(self.paths.home)
                 it.session = replace(it.session, cwd=cwd)
             if not it.session.importable:
@@ -240,13 +253,13 @@ class Importer:
 
         to_trash = [it for it in plan if it.ok and it.delete]
         if to_trash:
-            say("Moving Claude Code sessions to the trash…", len(plan), len(plan))
+            say("Moving local sessions to the trash…", len(plan), len(plan))
             report.claude_open = bool(any(it.session.desktop_meta for it in to_trash) and self.claude_open())
         for it in to_trash:
             try:
                 it.trashed = trash_session(it.session, self.paths, self.host)
             except (Fail, OSError) as e:
-                it.detail = f"Claude Code session kept: {e}"
+                it.detail = f"Original kept. {e}"
         self.refresh()
         say("Done", len(plan), len(plan))
         return report
@@ -254,7 +267,7 @@ class Importer:
     def _import(self, srv: AppServer, todo: list[PlanItem], say: Progress, base: int, total: int) -> None:
         say(f"Importing {len(todo)} session{'s' * (len(todo) != 1)}…", base, total)
         payload = {
-            "itemType": "SESSIONS", "description": "Selected Claude Code sessions", "cwd": None,
+            "itemType": "SESSIONS", "description": "Selected coding agent sessions", "cwd": None,
             "details": {
                 "plugins": [], "skills": [], "mcpServers": [], "hooks": [], "subagents": [], "commands": [],
                 "sessions": [{"path": str(it.staged), "cwd": it.session.cwd, "title": it.session.title}
@@ -296,7 +309,8 @@ class Importer:
         for it in plan:
             if it.status == "imported" or (it.ok and it.project):
                 ledger["imports"].append({
-                    "session_key": it.session.key, "claude_session_ids": it.session.cli_ids,
+                    "session_key": it.session.key,
+                    **it.session.source_ids(),
                     "title": it.session.title, "thread_id": it.thread_id,
                     "project_id": it.project.id if it.project else None,
                     "project_name": it.project.name if it.project else None,

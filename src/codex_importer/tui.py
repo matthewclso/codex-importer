@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import shutil
 import subprocess
 from dataclasses import dataclass
@@ -30,10 +31,11 @@ from textual.widgets import (
 from textual.widgets.option_list import Option
 
 from . import fmt
-from .claude import Session
 from .cloud import CONNECT, SETUP, CloudBridge, extension_folder
 from .codex import Project
 from .engine import Importer, PlanItem, Report
+from .sessions import Session
+from .system import Fail
 
 NO_PROJECT = "__none__"
 
@@ -185,10 +187,12 @@ class ConfirmScreen(ModalScreen[bool]):
             yield DataTable(id="plan", cursor_type="none", zebra_stripes=True)
             notes = []
             if any(it.session.cloud_id for it in self.plan):
-                notes.append("Cloud originals stay in Claude. Without a project, cloud threads use your home folder.")
+                notes.append("Cloud originals are always kept. Without a project, cloud threads use your home folder.")
             if deleting:
-                notes.append(f"After importing, {fmt.plural(deleting, 'Claude Code session')} will be moved to the "
+                notes.append(f"After importing, {fmt.plural(deleting, 'local session')} will be moved to the "
                              "trash. You can restore them from the Trash tab.")
+            if any(it.delete and it.session.antigravity_id for it in self.plan):
+                notes.append("Quit Antigravity before local deletion. If it stays open, the original will be kept.")
             if any(it.project and it.project.needs_codex_closed for it in self.plan):
                 notes.append("Threads are filed into Codex desktop projects while Codex is closed. "
                              "If it is open, a banner will ask you to close it.")
@@ -201,10 +205,10 @@ class ConfirmScreen(ModalScreen[bool]):
     def on_mount(self) -> None:
         colors = _palette(self.app)
         table = self.query_one("#plan", DataTable)
-        table.add_columns("Session", "Codex project", "Claude copy")
+        table.add_columns("Source", "Session", "Codex project", "Original")
         for it in self.plan:
             table.add_row(
-                Text(("Cloud · " if it.session.cloud_id else "") + fmt.clip(it.session.title, 60)),
+                Text(it.session.source_label), Text(fmt.clip(it.session.title, max(16, min(48, self.size.width - 65)))),
                 Text(it.project.name) if it.project else Text("no project", style="dim italic"),
                 Text("delete", style=f"bold {colors['error']}") if it.delete else Text("keep", style="dim"),
             )
@@ -285,7 +289,7 @@ class ProgressScreen(ModalScreen["Report | None"]):
                 verb = "Already in Codex" if it.status == "already in Codex" else "Imported"
                 result = Text(f"{verb} → {where}")
                 if it.trashed:
-                    result.append(" · Claude copy in trash", style="dim")
+                    result.append(" · Original in trash", style="dim")
                 if it.detail:
                     result.append(f" · {it.detail}", style=colors["warning"])
                 mark = Text("✔", style=f"bold {colors['success']}")
@@ -323,7 +327,8 @@ class SessionTable(DataTable):
         Binding("space", "app.toggle", "Select"),
         Binding("a", "app.select_all", "All"),
         Binding("p", "app.project", "Project"),
-        Binding("c", "app.cloud", "Cloud"),
+        Binding("c", "app.cloud", "Claude"),
+        Binding("g", "app.antigravity", "Antigravity"),
         Binding("d", "app.keep_delete", "Keep/Delete"),
         Binding("i", "app.import", "Import"),
         Binding("slash", "app.filter", "Filter"),
@@ -351,7 +356,7 @@ class TrashTable(DataTable):
 
 class ImporterApp(App[None]):
     TITLE = "Codex Importer"
-    SUB_TITLE = "Claude Code → Codex"
+    SUB_TITLE = "Coding agent sessions → Codex"
 
     CSS = """
     Screen { background: $background; }
@@ -373,7 +378,7 @@ class ImporterApp(App[None]):
     TabPane { padding: 1 1 0 1; }
 
     #top { height: 1; margin-bottom: 1; }
-    #btn-cloud { height: 1; min-width: 20; margin-left: 1; }
+    #btn-cloud, #btn-antigravity { height: 1; width: auto; min-width: 16; margin-left: 1; padding: 0 1; }
     #filter { width: 1fr; border: none; height: 1; padding: 0 1; margin: 0 0 1 0; background: $boost; }
     #filter:focus { background: $boost; border: none; }
     #sessions, #trash { height: 1fr; min-height: 4; }
@@ -446,7 +451,8 @@ class ImporterApp(App[None]):
             with TabPane("Sessions", id="tab-sessions"):
                 with Horizontal(id="top"):
                     yield Input(placeholder="Filter by title…   (press / from the list)", id="filter")
-                    yield Button("Connect cloud", id="btn-cloud", compact=True)
+                    yield Button("Claude Cloud", id="btn-cloud", compact=True)
+                    yield Button("Antigravity Cloud", id="btn-antigravity", compact=True)
                 yield SessionTable(id="sessions", cursor_type="row", zebra_stripes=True)
                 yield Static(id="empty")
                 yield Static(id="details")
@@ -456,7 +462,7 @@ class ImporterApp(App[None]):
                     yield Button("Keep / Delete", id="btn-keep")
                     yield Button("Import", id="btn-import", variant="primary", disabled=True)
             with TabPane("Trash", id="tab-trash"):
-                yield Static("Claude Code sessions deleted after importing are kept here. "
+                yield Static("Deleted local sessions are kept here. "
                              "Restore one to put it back where it was.", classes="hint")
                 yield TrashTable(id="trash", cursor_type="row", zebra_stripes=True)
                 with Horizontal(classes="actions"):
@@ -467,13 +473,15 @@ class ImporterApp(App[None]):
     def on_mount(self) -> None:
         self.theme = "tokyo-night"
         if self.importer.cloud:
-            self.query_one("#btn-cloud", Button).label = "Disconnect cloud"
+            self.query_one("#btn-cloud", Button).label = "Disconnect Claude"
+        if self.importer.antigravity_cloud:
+            self.query_one("#btn-antigravity", Button).label = "Disconnect Antigravity"
         table = self.query_one(SessionTable)
         table.add_column(" ", key="sel", width=1)
         table.add_column("Session", key="title")
         table.add_column("Last active", key="active", width=11)
         table.add_column("Codex project", key="project", width=16)
-        table.add_column("Claude copy", key="copy", width=11)
+        table.add_column("Original", key="copy", width=8)
         table.add_column("In Codex", key="status", width=16)
         self.query_one(TrashTable).add_columns("Deleted", "Session")
         table.loading = True
@@ -510,9 +518,8 @@ class ImporterApp(App[None]):
         table.display = bool(sessions)
         if not sessions:
             empty.update(Text.assemble(
-                ("No Claude Code sessions found.\n\n", "bold"),
-                "Looked in ", (str(self.importer.paths.claude_dir / "projects"), "italic"),
-                " and the Claude desktop app. Choose Connect cloud for sessions on the web.",
+                ("No local sessions found.\n\n", "bold"),
+                "Choose Claude Cloud or Antigravity Cloud to look for remote sessions.",
             ))
         self.rebuild()
         if sessions and not isinstance(self.focused, Input):
@@ -538,12 +545,12 @@ class ImporterApp(App[None]):
         colors = _palette(self)
         chosen = s.key in self.selected
         choice = self.choices.get(s.key, Choice())
-        title = Text(fmt.clip(s.title, max(24, min(70, self.size.width - 75))), style="bold" if chosen else "")
-        if s.cloud_id:
-            badge = "Cloud · archived" if s.archived else "Cloud"
-            title = Text.assemble((badge + "  ", f"bold {colors['accent']}"), title)
+        badge = s.source_label + (" · archived" if s.archived else "")
+        width = max(14, min(70, self.size.width - 73 - len(badge)))
+        title = Text.assemble((badge + "  ", f"{colors['accent']}"),
+                              (fmt.clip(s.title, width), "bold" if chosen else ""))
         if s.running:
-            title.append("  open in Claude", style=f"italic {colors['warning']}")
+            title.append(f"  open in {s.agent}", style=f"italic {colors['warning']}")
         if not s.importable:
             title.stylize("dim strike")
         record = self.importer.imported_as(s)
@@ -601,10 +608,10 @@ class ImporterApp(App[None]):
         lines = [
             Text(s.title, style="bold"),
             Text(f"{s.source_label} session · last active {fmt.timestamp(s.last_active)} · "
-                 f"{fmt.size(s.size)} · ran in {self.tilde(s.cwd)}"),
+                 f"{fmt.size(s.size)}" + (f" · ran in {self.tilde(s.cwd)}" if s.cwd else "")),
         ]
         if s.cloud_id:
-            lines[1] = Text(f"Claude Cloud · {s.key} · original always kept")
+            lines[1] = Text(f"{s.source_label} · {s.key} · original always kept")
         record = self.importer.imported_as(s)
         waiting = self.pending_threads.get(record["thread_id"]) if record else None
         if waiting:
@@ -615,14 +622,14 @@ class ImporterApp(App[None]):
                               f"(Codex thread {record['thread_id']}). Importing again files that thread instead "
                               "of making a copy.", style=colors["success"]))
         if s.running:
-            lines.append(Text("Open in Claude: it can be imported, but not deleted until you close it there.",
+            lines.append(Text(f"Open in {s.agent}. Close it before deleting the original.",
                               style=colors["warning"]))
         if not s.importable:
             lines.append(Text("Its transcript could not be found, so it cannot be imported.",
                               style=colors["error"]))
-        elif s.cloud_id:
+        elif s.cloud_id or s.antigravity_id:
             project = self.choices.get(s.key, Choice()).project
-            lines.append(Text("Working folder: " + self.tilde(project.path if project else self.importer.paths.home)))
+            lines.append(Text("Working folder: " + self.tilde(project.path if project else s.cwd or self.importer.paths.home)))
         elif not record and not s.running:
             lines.append(Text(f"Transcript: {self.tilde(s.transcript)}", style="dim"))
         details.update(Text("\n").join(lines))
@@ -648,7 +655,7 @@ class ImporterApp(App[None]):
                              ", ".join(f"{name} ({n})" for name, n in by_project.items()))
         deleting = sum(c.delete for c in chosen)
         if deleting:
-            text.append(f"\n{deleting} Claude cop{'ies' if deleting != 1 else 'y'} will be deleted after import",
+            text.append(f"\n{fmt.plural(deleting, 'original')} will be moved to Trash",
                         style=_palette(self)["error"])
         summary.update(text)
 
@@ -725,12 +732,38 @@ class ImporterApp(App[None]):
 
     # ---------------------------------------------------------------- actions
 
+    @on(Button.Pressed, "#btn-antigravity")
+    @work(group="connect-antigravity")
+    async def action_antigravity(self) -> None:
+        button = self.query_one("#btn-antigravity", Button)
+        if button.disabled:
+            return
+        if self.importer.antigravity_cloud:
+            self.importer.antigravity_cloud = None
+            button.label = "Antigravity Cloud"
+        else:
+            button.disabled = True
+            button.label = "Connecting…"
+            try:
+                await asyncio.to_thread(self.importer.connect_antigravity)
+            except (Fail, OSError) as e:
+                button.label = "Antigravity Cloud"
+                self.notify(str(e), title="Antigravity Cloud", severity="error", timeout=10)
+                return
+            finally:
+                button.disabled = False
+            button.label = "Disconnect Antigravity"
+            self.query_one("#filter", Input).value = ""
+            count = len(self.importer.antigravity_cloud.sessions)
+            self.notify(f"Found {fmt.plural(count, 'remote session')}. Keep Antigravity open for import.")
+        self.load(refresh=True)
+
     @on(Button.Pressed, "#btn-cloud")
     def action_cloud(self) -> None:
         button = self.query_one("#btn-cloud", Button)
         if self.importer.cloud:
             self.importer.disconnect_cloud()
-            button.label = "Connect cloud"
+            button.label = "Claude Cloud"
             self.load(refresh=True)
             return
 
@@ -738,7 +771,7 @@ class ImporterApp(App[None]):
             if not bridge:
                 return
             self.importer.cloud = bridge
-            button.label = "Disconnect cloud"
+            button.label = "Disconnect Claude"
             self.query_one("#filter", Input).value = ""
             self.load(refresh=True)
             self.notify(f"Connected to {fmt.plural(len(bridge.sessions), 'cloud session')}. Keep both tabs open.")
@@ -822,7 +855,7 @@ class ImporterApp(App[None]):
                 return
         deletable = [s for s in sessions if not s.running]
         if not deletable:
-            self.notify("It is open in Claude, so it will be kept. Close it there to delete it.",
+            self.notify("Close the open session before deleting it.",
                         severity="warning")
         delete = bool(deletable) and not all(self.choices.get(s.key, Choice()).delete for s in deletable)
         skipped = []
@@ -834,7 +867,7 @@ class ImporterApp(App[None]):
             self.choices.setdefault(s.key, Choice()).delete = delete
             self.update_row(s)
         if skipped:
-            self.notify(f"{fmt.plural(len(skipped), 'session')} open in Claude will be kept. "
+            self.notify(f"{fmt.plural(len(skipped), 'session')} still open will be kept. "
                         "Close it there to delete it.", severity="warning")
         self.update_summary()
 
@@ -915,6 +948,6 @@ class ImporterApp(App[None]):
             self.call_from_thread(self.notify, "Some files already existed and were left in the trash.",
                                   severity="warning")
         else:
-            self.call_from_thread(self.notify, "Restored to Claude Code.", title="Restored")
+            self.call_from_thread(self.notify, "Restored to the original app.", title="Restored")
         self.call_from_thread(self.refresh_trash)
         self.call_from_thread(self.load, True)

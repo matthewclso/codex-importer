@@ -101,7 +101,7 @@ def make_world(tmp_path: Path, setenv, delenv) -> World:
     }.items():
         setenv(key, value)
     for key in ("CLAUDE_CONFIG_DIR", "CODEX_IMPORTER_CLAUDE_DESKTOP_DIR", "CODEX_IMPORTER_CODEX_DESKTOP_HOME",
-                "CODEX_IMPORTER_ASSUME_APPS_CLOSED"):
+                "CODEX_IMPORTER_ANTIGRAVITY_DIR", "CODEX_IMPORTER_ASSUME_APPS_CLOSED"):
         delenv(key)
 
     now = time.time()

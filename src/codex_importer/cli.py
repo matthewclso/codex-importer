@@ -9,12 +9,12 @@ import sys
 from pathlib import Path
 
 from . import __version__
-from .claude import Session, resolve_session
 from .cloud import CONNECT, SETUP, CloudBridge, extension_folder
 from .engine import Importer, PlanItem, Report
 from .fmt import clip
 from .fmt import size as fmt_size
 from .fmt import timestamp as fmt_time
+from .sessions import Session, resolve_session
 from .system import Fail, read_json
 
 
@@ -23,22 +23,22 @@ def _width() -> int:
 
 
 def print_sessions(sessions: list[Session]) -> None:
-    head = f"{'#':>3}  {'Last active':<16}  {'Size':>8}  {'From':<11}  "
+    head = f"{'#':>3}  {'Last active':<16}  {'Size':>8}  {'From':<17}  "
     print(head + "Title")
     title_w = max(20, _width() - len(head) - 1)
     for i, s in enumerate(sessions, 1):
-        flags = (" [open in Claude]" if s.running else "") + (" [archived]" if s.archived else "") \
+        flags = (f" [open in {s.agent}]" if s.running else "") + (" [archived]" if s.archived else "") \
             + ("" if s.importable else " [no transcript]")
-        print(f"{i:>3}  {fmt_time(s.last_active):<16}  {fmt_size(s.size):>8}  {s.source_label:<11}  "
+        print(f"{i:>3}  {fmt_time(s.last_active):<16}  {fmt_size(s.size):>8}  {s.source_label:<17}  "
               f"{clip(s.title + flags, title_w)}")
 
 
 def print_plan(plan: list[PlanItem]) -> None:
-    title_w = max(20, min(60, _width() - 36))
-    print(f"  {'Session':<{title_w}}  {'Codex project':<16}  Claude copy")
+    title_w = max(20, min(60, _width() - 55))
+    print(f"  {'From':<17}  {'Session':<{title_w}}  {'Codex project':<16}  Original")
     for it in plan:
         proj = it.project.name if it.project else "(none)"
-        print(f"  {clip(it.session.title, title_w):<{title_w}}  {clip(proj, 16):<16}  "
+        print(f"  {it.session.source_label:<17}  {clip(it.session.title, title_w):<{title_w}}  {clip(proj, 16):<16}  "
               f"{'delete' if it.delete else 'keep'}")
 
 
@@ -48,7 +48,7 @@ def print_report(report: Report) -> None:
     for it in report.items:
         if it.ok:
             where = it.project.name if it.project else "no project"
-            gone = " · Claude copy moved to the trash" if it.trashed else ""
+            gone = " · Original moved to the trash" if it.trashed else ""
             print(f"  ✓ {clip(it.session.title, width):<{width}}  {it.status} → {where}{gone}")
         else:
             print(f"  ✗ {clip(it.session.title, width):<{width}}  failed: {it.detail}")
@@ -60,7 +60,7 @@ def print_report(report: Report) -> None:
     elif report.filing == "filed":
         print("\nFiled into projects. Reopen Codex desktop if it was open.")
     if any(it.trashed for it in report.items):
-        print("Trashed Claude Code sessions can be restored with `codex-importer restore`.")
+        print("Trashed sessions can be restored with `codex-importer restore`.")
         if report.claude_open:
             print("Claude desktop is open; it may keep listing deleted sessions until it restarts.")
 
@@ -95,7 +95,7 @@ def load_plan(imp: Importer, path: Path, project, delete: bool) -> list[PlanItem
 def cmd_extension(imp: Importer, args) -> int:
     print(SETUP)
     print(extension_folder(imp.host))
-    print("\nRun codex-importer and choose Connect cloud. " + CONNECT)
+    print("\nRun codex-importer and choose Claude Cloud. " + CONNECT)
     return 0
 
 
@@ -119,7 +119,7 @@ def cmd_list(imp: Importer, args) -> int:
     elif sessions:
         print_sessions(sessions)
     else:
-        print("No Claude Code sessions found.")
+        print("No sessions found.")
     return 0
 
 
@@ -151,7 +151,7 @@ def cmd_import(imp: Importer, args) -> int:
         if it.session.cloud_id and it.delete:
             raise Fail("Cloud originals are always kept. Use --keep or set the cloud entry to keep in your plan.")
         if it.delete and it.session.running:
-            raise Fail(f"{it.session.title!r} is open in Claude, so it cannot be deleted; close it or use --keep.")
+            raise Fail(f"{it.session.title!r} is open in {it.session.agent}. Close it or use --keep.")
 
     print(f"Plan ({len(plan)} session{'s' * (len(plan) != 1)}):")
     print_plan(plan)
@@ -173,9 +173,9 @@ def cmd_import(imp: Importer, args) -> int:
 
 def cmd_delete(imp: Importer, args) -> int:
     targets = [resolve_session(s, imp.sessions) for s in args.sessions]
-    print("Move these Claude Code sessions to the trash:")
+    print("Move these local sessions to the trash:")
     for s in targets:
-        print(f"  {s.title}")
+        print(f"  {s.source_label} · {s.title}")
     if not args.yes and (not sys.stdin.isatty() or input("Proceed? [y/N] ").strip().lower() not in ("y", "yes")):
         print("Nothing deleted.")
         return 1
@@ -230,20 +230,27 @@ def run_tui(imp: Importer) -> int:
     return 0
 
 
+def cloud_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--cloud", "--claude-cloud", action="store_true",
+                        help="include Claude Cloud through the paired browser extension")
+    parser.add_argument("--antigravity-cloud", action="store_true",
+                        help="include remote sessions from the signed-in Antigravity desktop app")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="codex-importer",
-        description="Import Claude Code sessions into Codex. Run with no command to open the terminal UI.",
+        description="Bring coding agent sessions into Codex from Claude Code and Antigravity. Run with no command to open the terminal UI.",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command")
 
-    p = sub.add_parser("extension", help="show the bundled Chrome / Edge extension folder and setup steps")
+    p = sub.add_parser("extension", help="set up the Claude Cloud browser extension")
     p.set_defaults(func=cmd_extension)
 
-    p = sub.add_parser("list", help="list Claude Code sessions")
+    p = sub.add_parser("list", help="list local and optionally cloud sessions")
     p.add_argument("--all", action="store_true", help="include archived sessions")
-    p.add_argument("--cloud", action="store_true", help="connect the browser extension and include cloud sessions")
+    cloud_options(p)
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_list)
 
@@ -252,12 +259,12 @@ def main(argv: list[str] | None = None) -> int:
     p.set_defaults(func=cmd_projects)
 
     p = sub.add_parser("import", help="import sessions without the UI")
-    p.add_argument("--cloud", action="store_true", help="connect the browser extension to import cloud sessions")
+    cloud_options(p)
     p.add_argument("sessions", nargs="*", metavar="SESSION",
-                   help="session title (exact), Claude desktop id, or Claude Code session id")
+                   help="exact title, session key, or unique native ID or prefix")
     p.add_argument("-p", "--project", help="Codex project name or id ('none' for no project)")
     act = p.add_mutually_exclusive_group()
-    act.add_argument("--keep", action="store_true", help="keep the Claude Code sessions (default)")
+    act.add_argument("--keep", action="store_true", help="keep original sessions (default)")
     act.add_argument("--delete", action="store_true", help="move them to the trash after importing")
     p.add_argument("--plan", metavar="FILE",
                    help='JSON: [{"session": "...", "project": "...", "action": "keep|delete"}, ...]')
@@ -266,7 +273,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("-y", "--yes", action="store_true", help="do not ask for confirmation")
     p.set_defaults(func=cmd_import)
 
-    p = sub.add_parser("delete", help="move Claude Code sessions to the trash without importing")
+    p = sub.add_parser("delete", help="move local sessions to the trash without importing")
     p.add_argument("sessions", nargs="+", metavar="SESSION")
     p.add_argument("-y", "--yes", action="store_true")
     p.set_defaults(func=cmd_delete)
@@ -288,6 +295,8 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             return run_tui(imp)
         try:
+            if getattr(args, "antigravity_cloud", False):
+                imp.connect_antigravity()
             if getattr(args, "cloud", False):
                 connect_cloud(imp, list_only=args.command == "list" or getattr(args, "dry_run", False))
             return args.func(imp, args)

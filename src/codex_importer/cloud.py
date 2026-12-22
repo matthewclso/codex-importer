@@ -14,7 +14,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
-from .claude import Session
+from .sessions import Session, write_messages
 from .system import Fail, Host
 
 CLOUD_ID = re.compile(r"(?:session|cse)_[a-zA-Z0-9_-]{1,128}")
@@ -62,9 +62,8 @@ def cloud_session(row: dict, home: Path) -> Session:
 
 def write_transcript(session: Session, pages, dest: Path) -> None:
     """Convert the ordered cloud event stream to the local JSONL shape Codex recognizes."""
-    previous = None
-    seen = set()
-    with dest.open("w", encoding="utf-8") as out:
+    def messages():
+        seen = set()
         for events in pages:
             for event in events:
                 payload = event.get("payload") or {}
@@ -80,17 +79,9 @@ def write_transcript(session: Session, pages, dest: Path) -> None:
                     if event_id in seen:
                         continue
                     seen.add(event_id)
-                uid = str(uuid.uuid4())
-                record = {
-                    "type": kind, "message": {**message, "role": kind}, "uuid": uid,
-                    "parentUuid": previous, "sessionId": session.primary, "cwd": session.cwd,
-                    "timestamp": event.get("created_at") or payload.get("timestamp"),
-                    "isSidechain": False, "userType": "external",
-                }
-                out.write(json.dumps(record) + "\n")
-                previous = uid
-    if previous is None:
-        raise Fail("Claude returned no importable messages for this session.")
+                yield kind, message, event.get("created_at") or payload.get("timestamp")
+
+    write_messages(session, messages(), dest)
 
 
 class CloudBridge(HTTPServer):

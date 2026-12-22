@@ -1,68 +1,14 @@
-"""Claude Code sessions: finding them, and moving them to (and back from) the trash."""
+"""Discover Claude Code sessions and their related files."""
 
 from __future__ import annotations
 
-import datetime as dt
 import json
-import re
-import shutil
-import time
-from dataclasses import dataclass
 from pathlib import Path
 
 from .fmt import clip
-from .system import Fail, Host, Paths, read_json, write_json
-
-UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
-
-
-@dataclass
-class Session:
-    key: str                       # Claude desktop id (local_…) or Claude Code session id
-    title: str
-    cwd: str
-    last_active: float             # unix seconds
-    cli_ids: list[str]             # Claude Code session ids it owns; [0] is the transcript imported
-    transcript: Path | None
-    desktop_meta: Path | None = None
-    archived: bool = False
-    running: bool = False
-    cloud_id: str | None = None
-
-    @property
-    def importable(self) -> bool:
-        return bool(self.cloud_id or self.transcript)
-
-    @property
-    def source(self) -> str:
-        if self.cloud_id:
-            return "cloud"
-        return "app" if self.desktop_meta else "cli"
-
-    @property
-    def source_label(self) -> str:
-        if self.cloud_id:
-            return "Claude Cloud"
-        return "Claude app" if self.desktop_meta else "Claude Code"
-
-    @property
-    def primary(self) -> str:
-        return self.cli_ids[0]
-
-    @property
-    def size(self) -> int | None:
-        try:
-            return self.transcript.stat().st_size if self.transcript else None
-        except OSError:
-            return None
-
-    def as_json(self) -> dict:
-        return {
-            "key": self.key, "title": self.title, "source": self.source, "cwd": self.cwd,
-            "last_active": self.last_active, "archived": self.archived, "running": self.running,
-            "claude_session_ids": self.cli_ids,
-            "transcript": str(self.transcript) if self.transcript else None, "size": self.size,
-        }
+from .sessions import UUID, Session
+from .sessions import resolve_session as resolve_session
+from .system import Host, Paths
 
 
 def _pid_alive(pid: int, proc_start: str | None) -> bool:
@@ -196,61 +142,7 @@ def discover_sessions(paths: Paths, host: Host) -> list[Session]:
     return sessions
 
 
-def resolve_session(spec: str, sessions: list[Session]) -> Session:
-    """Find a session by exact title, Claude desktop id, or Claude Code session id (or prefix)."""
-    s = spec.strip()
-    if s.startswith(("session_", "cse_")):
-        key = "session_" + s.split("_", 1)[1]
-        for session in sessions:
-            if session.cloud_id and session.key == key:
-                return session
-    low = s.lower().removeprefix("local_")
-    by_id = [x for x in sessions if low in (x.key.lower().removeprefix("local_"), *x.cli_ids)]
-    if not by_id and re.fullmatch(r"[0-9a-f-]{6,36}", low):
-        by_id = [x for x in sessions
-                 if x.key.lower().removeprefix("local_").startswith(low)
-                 or any(c.startswith(low) for c in x.cli_ids)]
-    matches = by_id or [x for x in sessions if x.title.lower() == s.lower()]
-    if len(matches) == 1:
-        return matches[0]
-    if not matches:
-        raise Fail(f"No Claude Code session matches {spec!r}. Run `codex-importer list` to see them.")
-    lines = "\n".join(f"  {m.key}  {m.title}" for m in matches)
-    raise Fail(f"{spec!r} matches {len(matches)} sessions; name one by id:\n{lines}")
-
-
-# ----------------------------------------------------------------------- trash
-
-
-@dataclass
-class TrashEntry:
-    path: Path
-    title: str
-    trashed_at: str
-
-
-def _stamp() -> str:
-    return dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-
-
-def _slug(text: str) -> str:
-    return re.sub(r"[^A-Za-z0-9]+", "-", text).strip("-")[:60] or "session"
-
-
-def trash_session(session: Session, paths: Paths, host: Host) -> Path:
-    """Move every file of a Claude Code session to the trash. Returns the trash entry."""
-    if session.cloud_id:
-        raise Fail("Cloud originals are always kept.")
-    if session.running:
-        raise Fail(f"{session.title!r} is still open in Claude; close it before deleting it.")
-    base = paths.trash / f"{_stamp()}-{_slug(session.title)}"
-    entry, n = base, 2
-    while entry.exists():
-        entry, n = Path(f"{base}-{n}"), n + 1
-    entry.mkdir(parents=True)
-    manifest = {"session": session.as_json(), "trashed_at": dt.datetime.now().isoformat(timespec="seconds"),
-                "moved": [], "tombstones": []}
-
+def trash_targets(session: Session, paths: Paths, host: Host) -> list[Path]:
     claude = paths.claude_dir
     mirror = host.claude_mirror_dir()
     targets: list[Path] = []
@@ -264,52 +156,4 @@ def trash_session(session: Session, paths: Paths, host: Host) -> Path:
     if session.desktop_meta:
         targets.append(session.desktop_meta)
 
-    for i, src in enumerate(p for p in dict.fromkeys(targets) if p.exists()):
-        dst = entry / f"{i:02d}-{src.name}"
-        shutil.move(str(src), str(dst))
-        manifest["moved"].append({"from": str(src), "to": str(dst)})
-        write_json(entry / "manifest.json", manifest)
-
-    if session.desktop_meta:
-        # Claude desktop leaves `deleted_<id>` tombstones when it deletes a session so it
-        # does not rediscover the transcripts as new sessions. Do the same.
-        now_ms = str(int(time.time() * 1000))
-        for sid in [session.key.removeprefix("local_"), *session.cli_ids]:
-            tomb = session.desktop_meta.parent / f"deleted_{sid}"
-            if not tomb.exists():
-                tomb.write_text(now_ms)
-                manifest["tombstones"].append(str(tomb))
-    write_json(entry / "manifest.json", manifest)
-    return entry
-
-
-def trash_entries(paths: Paths) -> list[TrashEntry]:
-    out = []
-    for p in sorted(paths.trash.glob("*"), reverse=True):
-        manifest = read_json(p / "manifest.json", None) if p.is_dir() else None
-        if manifest:
-            out.append(TrashEntry(p, manifest.get("session", {}).get("title", p.name),
-                                  manifest.get("trashed_at", "")))
-    return out
-
-
-def restore_entry(entry: Path) -> list[str]:
-    """Put a trashed session back. Returns paths that could not be restored."""
-    manifest = read_json(entry / "manifest.json", None)
-    if manifest is None:
-        raise Fail(f"{entry} is not a trash entry")
-    blocked = []
-    for move in manifest["moved"]:
-        src, dst = Path(move["to"]), Path(move["from"])
-        if not src.exists():
-            continue
-        if dst.exists():
-            blocked.append(str(dst))
-            continue
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(src), str(dst))
-    for tomb in manifest.get("tombstones", []):
-        Path(tomb).unlink(missing_ok=True)
-    if not blocked:
-        shutil.rmtree(entry)
-    return blocked
+    return targets

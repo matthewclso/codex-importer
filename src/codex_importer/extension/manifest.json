@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Codex Importer",
-  "version": "0.2.0",
-  "description": "Pair a Claude Code tab with the local Codex Importer. Read selected sessions without moving them.",
+  "version": "0.3.0",
+  "description": "Connect Claude Cloud to Codex Importer. Antigravity uses its desktop app and needs no extension.",
   "permissions": ["activeTab", "scripting"],
   "host_permissions": ["http://127.0.0.1/*"],
   "action": {"default_title": "Connect Claude Code to Codex Importer"},

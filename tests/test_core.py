@@ -42,7 +42,7 @@ def test_resolve_session(world):
     assert resolve_session("local_live", imp.sessions).key == "local_live"
     with pytest.raises(Fail, match="matches 2 sessions"):   # shared by two desktop sessions
         resolve_session(world.ids["app_hist_prior"], imp.sessions)
-    with pytest.raises(Fail, match="No Claude Code session"):
+    with pytest.raises(Fail, match="No session"):
         resolve_session("nope", imp.sessions)
 
 
