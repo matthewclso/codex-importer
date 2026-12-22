@@ -14,6 +14,7 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -31,17 +32,27 @@ SAMPLE = [
 
 
 async def render(out: Path, dialog: str | None, size: tuple[int, int] = (118, 34)) -> None:
+    from codex_importer.sessions import Session
     from codex_importer.tui import ImporterApp
 
-    root = Path(tempfile.mkdtemp(prefix="codex-importer-shot-"))
+    temp = tempfile.TemporaryDirectory(prefix="codex-importer-shot-")
+    root = Path(temp.name)
     world = make_world(root, os.environ.__setitem__, lambda k: os.environ.pop(k, None))
     work = world.home / "work"
     ids = {}
     for title, hours in SAMPLE:
         sid = ids[title] = str(uuid.uuid4())
+        if title in ("Migrate auth to OAuth 2.1", "Postgres index tuning"):
+            path = world.windows / ".gemini/antigravity/brain" / sid / ".system_generated/logs/transcript_full.jsonl"
+            write_jsonl(path, [{"type": "USER_INPUT", "content": title}], time.time() - hours * 3600)
+            continue
         path = world.claude / "projects" / re.sub(r"[^A-Za-z0-9]", "-", str(work)) / f"{sid}.jsonl"
         write_jsonl(path, transcript_lines(sid, str(work), title, "Done.", title), time.time() - hours * 3600)
     imp = world.importer()
+    cloud_id = str(uuid.uuid4())
+    imp.antigravity_cloud = SimpleNamespace(sessions=[
+        Session("antigravity-cloud:" + cloud_id, "Review checkout flow", str(world.home),
+                time.time() - 3 * 3600, [], None, cloud_id=cloud_id, antigravity_id=cloud_id)])
     # One session imported earlier, to show how that looks.
     write_json(imp.paths.ledger, {"version": 1, "imports": [{
         "session_key": ids["Fix flaky checkout E2E tests"], "claude_session_ids": [ids["Fix flaky checkout E2E tests"]],
@@ -55,7 +66,7 @@ async def render(out: Path, dialog: str | None, size: tuple[int, int] = (118, 34
     async with app.run_test(size=size) as pilot:
         await pilot.pause(0.5)
         table = app.query_one("#sessions")
-        for row in (1, 2, 4):
+        for row in (0, 2, 4):
             table.move_cursor(row=row)
             await pilot.press("space")
         research = imp.resolve_project("Research")
@@ -64,7 +75,7 @@ async def render(out: Path, dialog: str | None, size: tuple[int, int] = (118, 34
         for key in list(app.selected):
             app.choices[key].project = research
         app.choices[list(app.selected)[-1]].project = website
-        app.choices[list(app.selected)[0]].delete = True
+        app.choices[next(iter(app.selected))].delete = True
         app.rebuild()
         table.move_cursor(row=3)
         await pilot.pause(0.3)
@@ -80,6 +91,7 @@ async def render(out: Path, dialog: str | None, size: tuple[int, int] = (118, 34
                     break
         await pilot.pause(0.6)
         app.save_screenshot(filename=out.name, path=str(out.parent))
+    temp.cleanup()
 
 
 def main() -> None:
